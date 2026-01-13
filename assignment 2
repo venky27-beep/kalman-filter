@@ -1,0 +1,170 @@
+import yfinance as yf
+import pandas as pd
+import numpy as np
+from pykalman import KalmanFilter
+from sklearn.linear_model import Ridge
+import matplotlib.pyplot as plt
+
+
+# --- Step 1: Robust Data Fetching ---
+def get_data(ticker="MSFT", start="2015-01-01", end="2024-12-31"):
+    # Using Ticker.history is often more stable than download for single stocks
+    stock = yf.Ticker(ticker)
+    df = stock.history(start=start, end=end)
+
+    # Ensure we have a simple index and correct columns
+    if isinstance(df.columns, pd.MultiIndex):
+        df.columns = df.columns.get_level_values(0)
+
+    df = df[['Close', 'Volume']].copy()
+    return df
+
+
+# Step 2: Feature Engineering  ---
+def engineer_features(df):
+    df = df.copy()
+    # Log Returns
+    df['Log_Ret'] = np.log(df['Close'] / df['Close'].shift(1))
+
+    # Moving Averages
+    df['MA_5'] = df['Close'].rolling(window=5).mean()
+    df['MA_20'] = df['Close'].rolling(window=20).mean()
+
+    # Rolling Volatility & Momentum
+    df['Vol_Roll'] = df['Log_Ret'].rolling(window=20).std()
+    df['ROC'] = (df['Close'] - df['Close'].shift(5)) / df['Close'].shift(5)
+
+    # Drop NaNs created by rolling windows
+    return df.dropna()
+
+
+# Step 3: Kalman Filter Model
+def apply_kalman_filter(df):
+    # State = [Intercept, Beta_MA5, Beta_MA20]
+    # Observation = Price
+    # Formula: Price ~ Intercept + Beta1*MA5 + Beta2*MA20
+
+    # Construct Observation Matrix H: shape (N, 1, 3)
+    # We add a column of 1s for the intercept
+    features = df[['MA_5', 'MA_20']].values
+    obs_matrix = np.insert(features, 0, 1, axis=1)
+    obs_matrix = obs_matrix[:, np.newaxis, :]  # Reshape for pykalman
+
+    kf = KalmanFilter(
+        n_dim_obs=1,
+        n_dim_state=3,
+        initial_state_mean=np.zeros(3),
+        initial_state_covariance=np.ones((3, 3)),
+        transition_matrices=np.eye(3),  # Random Walk Assumption
+        observation_matrices=obs_matrix,  # Time-varying observation matrix
+        observation_covariance=1.0,  # R (Measurement Noise)
+        transition_covariance=0.01 * np.eye(3)  # Q (Process Noise)
+    )
+
+    # Run the filter
+    state_means, _ = kf.filter(df['Close'].values)
+
+    # Store results in DataFrame for easy plotting
+    df['Beta_Intercept'] = state_means[:, 0]
+    df['Beta_MA5'] = state_means[:, 1]
+    df['Beta_MA20'] = state_means[:, 2]
+
+    return df, state_means
+
+
+# Step 4 & 5: ML Integration & Signal Generation  ---
+def generate_signals(df, state_means):
+    # X: Today's State (Betas)
+    # Y: Tomorrow's Return (Shifted back by 1)
+
+    X = state_means
+    y_target = df['Log_Ret'].shift(-1)  # Target is NEXT day return
+
+    # Align data for training (drop last row where target is NaN)
+    valid_mask = ~np.isnan(y_target)
+    X_train = X[valid_mask]
+    y_train = y_target[valid_mask]
+
+    # Train Ridge Regression (Time-Series Split is better, but simple split used for demo)
+    split = int(len(X_train) * 0.8)
+    model = Ridge(alpha=1.0)
+    model.fit(X_train[:split], y_train[:split])
+
+    # Predict for ALL days (including the very last day to get tomorrow's signal)
+    df['Pred_Ret_Next_Day'] = model.predict(X)
+
+    # Generate Signals
+    threshold = 0.001  # 0.1% threshold
+    df['Signal'] = 0
+    df.loc[df['Pred_Ret_Next_Day'] > threshold, 'Signal'] = 1  # Long
+    df.loc[df['Pred_Ret_Next_Day'] < -threshold, 'Signal'] = -1  # Short
+
+    return df
+
+
+# Step 6 & 7: Backtesting & Evaluation  ---
+def backtest(df):
+    # Shift signal by 1: We trade at Close of Day T based on Signal from Day T
+    # So the return we get is Log_Ret of Day T+1.
+    # To align in dataframe: Position(T) * Return(T+1)
+    # In pandas: Signal.shift(1) aligns "Yesterday's Signal" with "Today's Return"
+
+    df['Strategy_Ret'] = df['Signal'].shift(1) * df['Log_Ret']
+
+    # Transaction Costs (approx 0.1% per trade)
+    trades = df['Signal'].diff().fillna(0).abs()
+    df['Strategy_Ret_Net'] = df['Strategy_Ret'] - (trades * 0.001)
+
+    # Cumulative Returns
+    df['Cum_Ret'] = df['Strategy_Ret_Net'].cumsum().apply(np.exp)
+    df['Benchmark'] = df['Log_Ret'].cumsum().apply(np.exp)
+
+    # Metrics
+    sharpe = np.sqrt(252) * df['Strategy_Ret_Net'].mean() / df['Strategy_Ret_Net'].std()
+    drawdown = (df['Cum_Ret'] / df['Cum_Ret'].cummax()) - 1
+    max_drawdown = drawdown.min()
+
+    return df, sharpe, max_drawdown
+
+
+# --- Execution ---
+print("Fetching Data...")
+data = get_data()
+data = engineer_features(data)
+
+print("Running Kalman Filter...")
+data, kf_states = apply_kalman_filter(data)
+
+print("Training ML Model & Generating Signals...")
+data = generate_signals(data, kf_states)
+
+print("Backtesting...")
+data, sharpe, mdd = backtest(data)
+
+print("-" * 30)
+print(f"RESULTS:")
+print(f"Sharpe Ratio: {sharpe:.4f}")
+print(f"Max Drawdown: {mdd:.2%}")
+print(f"Final Portfolio Value: {data['Cum_Ret'].iloc[-1]:.4f} (vs Benchmark: {data['Benchmark'].iloc[-1]:.4f})")
+print("-" * 30)
+
+#  Visualizations for Report ---
+
+# Plot 1: Filtered Betas (State Evolution)
+plt.figure(figsize=(12, 6))
+plt.plot(data.index, data['Beta_MA5'], label='Beta (5-Day MA)')
+plt.plot(data.index, data['Beta_MA20'], label='Beta (20-Day MA)')
+plt.title('Time-Varying Feature Importance (Kalman States)')
+plt.legend()
+plt.grid(True)
+plt.show()
+
+# Plot 2: Equity Curve
+plt.figure(figsize=(12, 6))
+plt.plot(data.index, data['Cum_Ret'], label='Kalman Strategy', color='green')
+plt.plot(data.index, data['Benchmark'], label='Buy & Hold (MSFT)', color='gray', linestyle='--')
+plt.title('Strategy Performance vs Benchmark')
+plt.ylabel('Normalized Value ($1 start)')
+plt.legend()
+plt.grid(True)
+plt.show()
